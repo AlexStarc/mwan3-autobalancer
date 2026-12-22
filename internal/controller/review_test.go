@@ -255,6 +255,18 @@ func TestEpochOverrideIsolationAndScheduleStatus(t *testing.T) {
 	if err != nil || r.NextProbeAt != nil {
 		t.Fatal("offline on-change channel schedules a probe", r, err)
 	}
+	offline := x.adapter.ReadFile
+	x.now = x.now.Add(8 * time.Second)
+	x.adapter.ReadFile = read
+	r, err = e.Status(ctx)
+	if err != nil || !r.Channels[0].Online || r.NextProbeAt != nil || r.Channels[0].Phase != "holding" {
+		t.Fatal("brief reconnect restarted completed calibration", r, err)
+	}
+	x.adapter.ReadFile = offline
+	if _, err = e.Status(ctx); err != nil {
+		t.Fatal(err)
+	}
+	x.now = x.now.Add(5 * time.Minute)
 	x.adapter.ReadFile = read
 	r, err = e.Status(ctx)
 	if err != nil || r.NextProbeAt == nil || r.Channels[0].NextProbeAt == nil || !r.NextProbeAt.After(x.now) || r.Channels[1].NextProbeAt != nil {

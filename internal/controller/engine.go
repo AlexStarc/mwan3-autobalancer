@@ -15,6 +15,7 @@ import (
 )
 
 type Schedule struct {
+	OfflineSince     time.Time `json:"offline_since,omitempty"`
 	Epoch            string    `json:"epoch"`
 	SettleUntil      time.Time `json:"settle_until"`
 	CalibrationUntil time.Time `json:"calibration_until"`
@@ -24,11 +25,10 @@ type Schedule struct {
 	WindowSeconds    int64     `json:"window_seconds"`
 }
 
-const petraGrace = 5 * time.Minute
+const reconnectGrace = 5 * time.Minute
 
 type State struct {
-	PetraLost         time.Time                `json:"petra_lost,omitempty"`
-	PetraRestore      bool                     `json:"petra_restore,omitempty"`
+	RestoreWeights    bool                     `json:"restore_weights,omitempty"`
 	ProbeThrottle     map[string]ProbeThrottle `json:"probe_throttle"`
 	Samples           map[string]Sample        `json:"samples"`
 	Schedule          map[string]Schedule      `json:"schedule"`
@@ -121,6 +121,45 @@ func channelEpoch(s Snapshot, c Channel) string {
 	}{provider, s.Config.Policy, target, s.Config.For(c.Interface).Bytes, s.Config.MaxProbeBytes, s.Config.MinimumBytes, s.Config.Timeout, s.Config.MinimumSeconds, s.Config.Alpha, c.Member, c.Interface, c.Device, c.SourceIP, c.Metric, c.BaselineWeight, c.Online, s.Mask, c.ID})
 	return string(b)
 }
+func (sc Schedule) withinGrace(now time.Time) bool {
+	elapsed := now.Sub(sc.OfflineSince)
+	return elapsed >= 0 && elapsed < reconnectGrace
+}
+
+func (sc *Schedule) holdDisconnect(c Channel, now time.Time) bool {
+	if c.Online || !c.Enabled {
+		return false
+	}
+	if sc.OfflineSince.IsZero() {
+		var previous struct{ Online bool }
+		if json.Unmarshal([]byte(sc.Epoch), &previous) != nil || !previous.Online {
+			return false
+		}
+		sc.OfflineSince = now
+	}
+	return sc.withinGrace(now)
+}
+
+func (e *Engine) waitingForReconnect(s Snapshot, now time.Time) bool {
+	channels := append([]Channel(nil), s.Channels...)
+	pending := false
+	for i, c := range channels {
+		sc := e.state.Schedule[c.Interface]
+		if sc.OfflineSince.IsZero() {
+			continue
+		}
+		var previous struct{ Device, Source string }
+		if c.Online || !sc.withinGrace(now) || json.Unmarshal([]byte(sc.Epoch), &previous) != nil {
+			return false
+		}
+		channels[i].Online = true
+		channels[i].Device = previous.Device
+		channels[i].SourceIP = previous.Source
+		pending = true
+	}
+	return pending && s.generationFor(channels) == e.state.AppliedGeneration
+}
+
 func (e *Engine) refresh(ctx context.Context) (Snapshot, error) {
 	s, err := e.Adapter.Discover(ctx)
 	if err != nil {
@@ -148,27 +187,19 @@ func (e *Engine) refresh(ctx context.Context) (Snapshot, error) {
 				e.state.ProbeThrottle[c.Interface] = ProbeThrottle{RetryAfter: now.Add(automaticAttemptInterval)}
 			}
 		}
-		// Keep the last online epoch while mwan3 handles immediate failover.
-		if c.Interface == "petra" {
-			var previous struct{ Online bool }
-			if !c.Online && c.Enabled && json.Unmarshal([]byte(sc.Epoch), &previous) == nil && previous.Online {
-				if e.state.PetraLost.IsZero() {
-					e.state.PetraLost = now
-				}
-				if now.Sub(e.state.PetraLost) >= 0 && now.Sub(e.state.PetraLost) < petraGrace {
-					continue
-				}
+		if sc.holdDisconnect(c, now) {
+			e.state.Schedule[c.Interface] = sc
+			continue
+		}
+		if !sc.OfflineSince.IsZero() {
+			if c.Online && sc.withinGrace(now) && sc.Epoch == epoch {
+				sc.SettleUntil = now.Add(settleDuration(s.Config))
+				e.state.RestoreWeights = true
+			} else {
+				// The first observation after expiry can already be online.
+				sc.Epoch = ""
 			}
-			if !e.state.PetraLost.IsZero() {
-				elapsed := now.Sub(e.state.PetraLost)
-				e.state.PetraRestore = c.Online && elapsed >= 0 && elapsed < petraGrace && sc.Epoch == epoch
-				if e.state.PetraRestore {
-					sc.SettleUntil = now.Add(settleDuration(s.Config))
-				} else {
-					sc.Epoch = ""
-				}
-				e.state.PetraLost = time.Time{}
-			}
+			sc.OfflineSince = time.Time{}
 		}
 		if sc.Epoch != epoch {
 			delete(e.state.Samples, c.Interface)
@@ -189,10 +220,6 @@ func (e *Engine) refresh(ctx context.Context) (Snapshot, error) {
 	}
 	for iface := range e.state.Schedule {
 		if !seen[iface] {
-			if iface == "petra" {
-				e.state.PetraLost = time.Time{}
-				e.state.PetraRestore = false
-			}
 			delete(e.state.Schedule, iface)
 			delete(e.state.Samples, iface)
 			delete(e.state.ProbeStates, iface)
@@ -520,11 +547,10 @@ func (e *Engine) Reconcile(ctx context.Context, s Snapshot, explicit bool) error
 	old := append([]int(nil), e.state.Weights...)
 	last := e.state.LastApply
 	changed := e.state.AppliedGeneration != s.Generation
-	if !explicit && !e.state.PetraLost.IsZero() && e.state.Generation == s.Generation {
-		e.mu.Unlock()
-		return e.save()
-	}
-	restoring := !explicit && e.state.PetraRestore && !changed && len(old) == len(weights)
+	// Only defer a stock rebuild when the entire difference from the
+	// applied topology consists of temporary disconnects.
+	holdDisconnect := !explicit && changed && len(old) == len(s.Channels) && e.waitingForReconnect(s, now)
+	restoring := !explicit && e.state.RestoreWeights && !changed && len(old) == len(weights)
 	if restoring {
 		weights = old
 	}
@@ -563,6 +589,9 @@ func (e *Engine) Reconcile(ctx context.Context, s Snapshot, explicit bool) error
 		_ = e.save()
 		return err
 	}
+	if holdDisconnect && NativeBaseline(actual, s) {
+		return e.save()
+	}
 	leafChanged := !exists || !equivalentRules(got, expected)
 	_, proposedRules, buildErr := BuildRules(s, weights)
 	if buildErr != nil {
@@ -576,7 +605,7 @@ func (e *Engine) Reconcile(ctx context.Context, s Snapshot, explicit bool) error
 		}
 		e.mu.Lock()
 		e.state.Weights = weights
-		e.state.PetraRestore = false
+		e.state.RestoreWeights = false
 		e.state.AppliedGeneration = s.Generation
 		e.clearDeferredDiagnostic()
 		if explicit {
@@ -608,7 +637,7 @@ func (e *Engine) Reconcile(ctx context.Context, s Snapshot, explicit bool) error
 	}
 	e.state.ApplyBlocked = ""
 	e.state.LastApply = now
-	e.state.PetraRestore = false
+	e.state.RestoreWeights = false
 	e.state.AppliedGeneration = s.Generation
 	s.Applied = append([]int(nil), weights...)
 	e.makeReport(s, now)

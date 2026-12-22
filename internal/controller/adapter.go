@@ -18,6 +18,7 @@ import (
 )
 
 type Snapshot struct {
+	generationPrefix   []byte
 	Config             Config
 	Channels           []Channel
 	Generation         string
@@ -192,23 +193,27 @@ func (a *Adapter) Discover(ctx context.Context) (Snapshot, error) {
 	if err != nil {
 		return s, err
 	}
-	data, _ := json.Marshal(struct {
-		Channels   []Channel
-		Mask       uint32
-		Policy     string
-		LastResort string
-	}{s.Channels, s.Mask, s.Config.Policy, s.LastResort})
-	hash := sha256.New()
-	hash.Write(raw)
-	hash.Write(rawAuto)
-	hash.Write(data)
-	s.Generation = hex.EncodeToString(hash.Sum(nil))
+	// Keep the original generation format for persisted applied weights.
+	s.generationPrefix = append(append([]byte(nil), raw...), rawAuto...)
+	s.Generation = s.generationFor(s.Channels)
 	save, readErr := a.Runner.Run(ctx, []string{"iptables-save", "-t", "mangle"}, "")
 	if readErr == nil {
 		s.LiveSave = save
 		s.Applied = CurrentWeights(save, s)
 	}
 	return s, nil
+}
+
+func (s Snapshot) generationFor(channels []Channel) string {
+	data, _ := json.Marshal(struct {
+		Channels           []Channel
+		Mask               uint32
+		Policy, LastResort string
+	}{channels, s.Mask, s.Config.Policy, s.LastResort})
+	hash := sha256.New()
+	hash.Write(s.generationPrefix)
+	hash.Write(data)
+	return hex.EncodeToString(hash.Sum(nil))
 }
 
 // Decode the same cumulative probabilities as the native mwan3 leaf; unknown rules remain unclaimed.
