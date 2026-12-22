@@ -432,9 +432,11 @@ func (a *Adapter) Apply(ctx context.Context, s Snapshot, w []int, explicit ...bo
 		return a.RecoverFailedApply(s.Config.Policy, fmt.Errorf("post-commit inspection failed: %w", err))
 	}
 	got, _ := chainLines(after, "mwan3_policy_"+s.Config.Policy)
-	if !equivalentRules(got, rules) || otherRules(before, "mwan3_policy_"+s.Config.Policy) != otherRules(after, "mwan3_policy_"+s.Config.Policy) {
+	leafOK := equivalentRules(got, rules)
+	othersOK := otherRules(before, chain) == otherRules(after, chain)
+	if !leafOK || !othersOK {
 		unlock()
-		return a.RecoverFailedApply(s.Config.Policy, errors.New("post-commit policy verification failed"))
+		return a.RecoverFailedApply(s.Config.Policy, fmt.Errorf("post-commit policy verification failed: leaf_match=%t other_rules_match=%t", leafOK, othersOK))
 	}
 	// Store the inspected kernel representation, including probability quantization, for conflict checks.
 	if err = a.Recovery.RecordChain(ruleHash(got)); err != nil {
@@ -455,7 +457,11 @@ func equivalentRules(a, b []string) bool {
 				if tokens[i] == "--probability" {
 					f, err := strconv.ParseFloat(tokens[i+1], 64)
 					if err == nil {
-						tokens[i+1] = fmt.Sprintf("%.8f", f)
+						// xt_statistic uses a 31-bit probability scale. Compare the
+						// actual thresholds, including values near decimal rounding boundaries.
+						if f >= 0 && f <= 1 {
+							tokens[i+1] = fmt.Sprintf("%.0f", math.Round(f*(1<<31)))
+						}
 					}
 				}
 			}

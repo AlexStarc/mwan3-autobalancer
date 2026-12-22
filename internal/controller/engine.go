@@ -23,7 +23,12 @@ type Schedule struct {
 	Complete         bool      `json:"complete"`
 	WindowSeconds    int64     `json:"window_seconds"`
 }
+
+const petraGrace = 5 * time.Minute
+
 type State struct {
+	PetraLost         time.Time                `json:"petra_lost,omitempty"`
+	PetraRestore      bool                     `json:"petra_restore,omitempty"`
 	ProbeThrottle     map[string]ProbeThrottle `json:"probe_throttle"`
 	Samples           map[string]Sample        `json:"samples"`
 	Schedule          map[string]Schedule      `json:"schedule"`
@@ -143,6 +148,28 @@ func (e *Engine) refresh(ctx context.Context) (Snapshot, error) {
 				e.state.ProbeThrottle[c.Interface] = ProbeThrottle{RetryAfter: now.Add(automaticAttemptInterval)}
 			}
 		}
+		// Keep the last online epoch while mwan3 handles immediate failover.
+		if c.Interface == "petra" {
+			var previous struct{ Online bool }
+			if !c.Online && c.Enabled && json.Unmarshal([]byte(sc.Epoch), &previous) == nil && previous.Online {
+				if e.state.PetraLost.IsZero() {
+					e.state.PetraLost = now
+				}
+				if now.Sub(e.state.PetraLost) >= 0 && now.Sub(e.state.PetraLost) < petraGrace {
+					continue
+				}
+			}
+			if !e.state.PetraLost.IsZero() {
+				elapsed := now.Sub(e.state.PetraLost)
+				e.state.PetraRestore = c.Online && elapsed >= 0 && elapsed < petraGrace && sc.Epoch == epoch
+				if e.state.PetraRestore {
+					sc.SettleUntil = now.Add(settleDuration(s.Config))
+				} else {
+					sc.Epoch = ""
+				}
+				e.state.PetraLost = time.Time{}
+			}
+		}
 		if sc.Epoch != epoch {
 			delete(e.state.Samples, c.Interface)
 			window := CalibrationWindow(s)
@@ -162,6 +189,10 @@ func (e *Engine) refresh(ctx context.Context) (Snapshot, error) {
 	}
 	for iface := range e.state.Schedule {
 		if !seen[iface] {
+			if iface == "petra" {
+				e.state.PetraLost = time.Time{}
+				e.state.PetraRestore = false
+			}
 			delete(e.state.Schedule, iface)
 			delete(e.state.Samples, iface)
 			delete(e.state.ProbeStates, iface)
@@ -489,6 +520,14 @@ func (e *Engine) Reconcile(ctx context.Context, s Snapshot, explicit bool) error
 	old := append([]int(nil), e.state.Weights...)
 	last := e.state.LastApply
 	changed := e.state.AppliedGeneration != s.Generation
+	if !explicit && !e.state.PetraLost.IsZero() && e.state.Generation == s.Generation {
+		e.mu.Unlock()
+		return e.save()
+	}
+	restoring := !explicit && e.state.PetraRestore && !changed && len(old) == len(weights)
+	if restoring {
+		weights = old
+	}
 	freshSample := false
 	for _, sample := range e.state.Samples {
 		if valid(sample, now, s.Config.MaxAge) && sample.At.After(last) {
@@ -537,6 +576,7 @@ func (e *Engine) Reconcile(ctx context.Context, s Snapshot, explicit bool) error
 		}
 		e.mu.Lock()
 		e.state.Weights = weights
+		e.state.PetraRestore = false
 		e.state.AppliedGeneration = s.Generation
 		e.clearDeferredDiagnostic()
 		if explicit {
@@ -554,7 +594,7 @@ func (e *Engine) Reconcile(ctx context.Context, s Snapshot, explicit bool) error
 	if !leafChanged && !ShouldApply(old, weights, now, last, changed, s.Config.Hysteresis, s.Config.MinimumApply) {
 		return nil
 	}
-	if !last.IsZero() && now.Sub(last) < s.Config.MinimumApply {
+	if !restoring && !last.IsZero() && now.Sub(last) < s.Config.MinimumApply {
 		return nil
 	}
 	if err = e.Adapter.Apply(ctx, s, weights, explicit); err != nil {
@@ -568,6 +608,7 @@ func (e *Engine) Reconcile(ctx context.Context, s Snapshot, explicit bool) error
 	}
 	e.state.ApplyBlocked = ""
 	e.state.LastApply = now
+	e.state.PetraRestore = false
 	e.state.AppliedGeneration = s.Generation
 	s.Applied = append([]int(nil), weights...)
 	e.makeReport(s, now)
@@ -583,9 +624,8 @@ func (e *Engine) Tick(ctx context.Context) error {
 		return err
 	}
 	if s.Config.Enabled && s.Config.HasProbeTarget() {
-		if err = e.Cycle(ctx, false, s.Config.Mode == "automatic"); err != nil {
-			return err
-		}
+		// Cycle already reconciles its fresh snapshot after measuring.
+		return e.Cycle(ctx, false, s.Config.Mode == "automatic")
 	}
 	return e.Reconcile(ctx, s, false)
 }
