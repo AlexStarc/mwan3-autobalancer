@@ -1,0 +1,13 @@
+#!/bin/sh
+# A late disconnected can overwrite ifup. Stock ignores connected:1.
+[ "$MWAN3_SHUTDOWN" != 1 ] || exit 0
+case "$ACTION:$FIRSTCONNECT" in
+	connected:1|disconnected:*) ;;
+	*) exit 0 ;;
+esac
+case "$INTERFACE" in ''|*[!a-zA-Z0-9_-]*) exit 0;; esac
+[ "$(cat "/var/run/mwan3/iface_state/$INTERFACE" 2>/dev/null)" = offline ] || exit 0
+[ "$(cat "/var/run/mwan3track/$INTERFACE/STATUS" 2>/dev/null)" = online ] || exit 0
+# Let mwan3track return from hotplug and finish a real tracking round.
+# Do not inherit the stock lock or keep the caller's pipes open.
+setsid /usr/libexec/mwan3-autobalancer/reconnect "$INTERFACE" "$DEVICE" </dev/null >/dev/null 2>&1 &

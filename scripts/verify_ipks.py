@@ -52,7 +52,7 @@ def inspect(path, expected):
             raise ValueError("invalid ELF program headers")
         if any(struct.unpack_from("<I", binary, offset + index * entry_size)[0] == 3 for index in range(count)):
             raise ValueError("backend has a dynamic loader")
-        required = {"etc/init.d/mwan3-autobalancer", "etc/config/mwan3_autobalancer", "usr/libexec/mwan3-autobalancer/watchdog", "usr/libexec/mwan3-autobalancer/restore", "usr/libexec/rpcd/mwan3.autobalancer"}
+        required = {"etc/hotplug.d/iface/19-mwan3-autobalancer", "usr/libexec/mwan3-autobalancer/reconnect", "etc/init.d/mwan3-autobalancer", "etc/config/mwan3_autobalancer", "usr/libexec/mwan3-autobalancer/watchdog", "usr/libexec/mwan3-autobalancer/restore", "usr/libexec/rpcd/mwan3.autobalancer"}
     else:
         required = {"www/luci-static/resources/view/network/mwan3-autobalancer.js", "usr/share/luci/menu.d/luci-app-mwan3-autobalancer.json", "usr/share/rpcd/acl.d/luci-app-mwan3-autobalancer.json", "usr/lib/lua/luci/i18n/mwan3-autobalancer.ru.lmo", "etc/uci-defaults/40-mwan3-autobalancer-language"}
     if not required.issubset(content):
