@@ -196,3 +196,130 @@ func TestHotplugGenerationChangeCannotClaimForeignLeaf(t *testing.T) {
 		t.Fatal("fresh stable generation claimed a genuinely foreign leaf", err, e.state)
 	}
 }
+
+func TestStockMembershipLagRecoversWithoutRecalibration(t *testing.T) {
+	ctx := context.Background()
+	x, e, s := calibratedAutomaticEngine(t)
+	stock := x.save
+	if err := e.Reconcile(ctx, s, false); err != nil {
+		t.Fatal(err)
+	}
+	samples := persistedJSON(t, e.state.Samples)
+	weights := persistedJSON(t, e.state.Weights)
+	read, run := x.adapter.ReadFile, x.runner.fn
+	disconnectFixtureWAN(x)
+	offline := x.save
+	x.save = stock // netifd lost the WAN before mwan3 rebuilt the policy.
+	for i := 0; i < 3; i++ {
+		x.now = x.now.Add(20 * time.Second)
+		var deferred *DeferredApplyError
+		if err := e.Tick(ctx); !errors.As(err, &deferred) || e.state.ApplyBlocked != "" || x.save != stock {
+			t.Fatal("stock membership lag must be read-only and retryable", err)
+		}
+	}
+	x.adapter.ReadFile, x.runner.fn, x.save = read, run, offline
+	var deferred *DeferredApplyError
+	if err := e.Tick(ctx); !errors.As(err, &deferred) || x.save != offline {
+		t.Fatal("returning WAN ahead of stock rebuild", err)
+	}
+	if x.runner.count("uci") != 0 || mutatingRestoreCount(x) != 1 {
+		t.Fatal("wrote configuration or rules during mismatch")
+	}
+	x.save = stock
+	for i := 0; i < 12; i++ {
+		x.now = x.now.Add(20 * time.Second)
+		if err := e.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if e.state.ApplyDeferred != "" || e.state.LastError != "" || e.state.ApplyBlocked != "" ||
+		persistedJSON(t, e.state.Samples) != samples || persistedJSON(t, e.state.Weights) != weights ||
+		mutatingRestoreCount(x) != 2 || x.runner.count("mwan3") != 0 || x.runner.count("uci") != 0 {
+		t.Fatal("did not converge with a single restore from existing samples", e.state)
+	}
+}
+
+func TestStockRebuildPreservesHysteresis(t *testing.T) {
+	ctx := context.Background()
+	x, e, s := calibratedAutomaticEngine(t)
+	stock := x.save
+	if err := e.Reconcile(ctx, s, false); err != nil {
+		t.Fatal(err)
+	}
+	previous := x.save
+	sample := e.state.Samples["a"]
+	sample.Speed = 79
+	e.state.Samples["a"] = sample
+	x.now = x.now.Add(time.Minute)
+	x.save = stock
+	if err := e.Tick(ctx); err != nil || x.save != previous {
+		t.Fatal("stock rebuild bypassed hysteresis", err, x.save)
+	}
+	if err := e.Tick(ctx); err != nil || mutatingRestoreCount(x) != 2 {
+		t.Fatal("rewrote stable weights", err)
+	}
+}
+
+func TestStockLagDuringTransactionDoesNotArmLease(t *testing.T) {
+	for _, stage := range []string{"before-test", "after-test"} {
+		t.Run(stage, func(t *testing.T) {
+			x, e, s := calibratedAutomaticEngine(t)
+			stock := x.save
+			other := makeFixture(t)
+			disconnectFixtureWAN(other)
+			run := x.runner.fn
+			reads := 0
+			x.runner.fn = func(args []string, input string) (string, error) {
+				if args[0] == "iptables-save" {
+					reads++
+					if stage == "before-test" && reads == 3 {
+						x.save = other.save
+					}
+				}
+				if stage == "after-test" && args[0] == "iptables-restore" && args[1] == "--test" {
+					x.save = other.save
+				}
+				return run(args, input)
+			}
+			var deferred *DeferredApplyError
+			if err := e.Reconcile(context.Background(), s, false); !errors.As(err, &deferred) ||
+				x.runner.count("uci") != 0 || mutatingRestoreCount(x) != 0 || x.save != other.save {
+				t.Fatal("mismatch during validation was not deferred", err)
+			}
+			if _, err := os.Stat(filepath.Join(x.dir, "lease.json")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("lease armed during conflict", err)
+			}
+			x.runner.fn, x.save = run, stock
+			if err := e.Tick(context.Background()); err != nil || mutatingRestoreCount(x) != 1 || x.runner.count("mwan3") != 0 {
+				t.Fatal("stock recovery failed", err)
+			}
+		})
+	}
+}
+
+func TestStockLagDoesNotAuthorizeForeignRulesOrManualPause(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		x, e, s := calibratedAutomaticEngine(t)
+		other := makeFixture(t)
+		disconnectFixtureWAN(other)
+		x.save = other.save
+		var deferred *DeferredApplyError
+		if err := e.Reconcile(context.Background(), s, false); !errors.As(err, &deferred) {
+			t.Fatal(err)
+		}
+		if manual {
+			x.cfg.Values["main"]["mode"] = "observe"
+			x.save = fixtureStockLeaf()
+		} else {
+			x.save = strings.Replace(x.save, "0x300/0x3f00", "0x200/0x3f00", 1)
+		}
+		before := x.save
+		err := e.Tick(context.Background())
+		if !manual && (err == nil || e.state.ApplyBlocked == "") {
+			t.Fatal("foreign mark did not block", err)
+		}
+		if x.cfg.Values["main"].Text("mode") != "observe" || x.save != before || mutatingRestoreCount(x) != 0 {
+			t.Fatal("unsafe automatic recovery")
+		}
+	}
+}

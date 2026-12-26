@@ -265,6 +265,33 @@ func NativeBaseline(save string, s Snapshot) bool {
 	}
 	return remaining == 0
 }
+
+// During hotplug, netifd and mwan3 can disagree about which WANs are up.
+// Reconstruct the active set from the rules and validate the entire stock
+// grammar against it. This is evidence for waiting only, never for writing.
+func stockMembershipLag(save string, s Snapshot) bool {
+	chain := "mwan3_policy_" + s.Config.Policy
+	lines, exists := chainLines(save, chain)
+	if !exists || len(lines) == 0 {
+		return false
+	}
+	active := make(map[string]bool)
+	for _, line := range lines {
+		r, err := parseLeafRule(line, chain, s.Mask)
+		if err != nil {
+			return false
+		}
+		if !r.out && r.fallback == "" {
+			active[r.iface] = true
+		}
+	}
+	s.Channels = append([]Channel(nil), s.Channels...)
+	for i, c := range s.Channels {
+		s.Channels[i].Online = c.Enabled && active[c.Interface]
+	}
+	return NativeBaseline(save, s)
+}
+
 func (a *Adapter) OwnedLeaf(save string, s Snapshot) bool {
 	var lease Lease
 	if ReadJSON(filepath.Join(a.Recovery.Dir, "lease.json"), &lease) != nil || lease.Policy != s.Config.Policy || lease.ChainHash == "" || lease.RestoreRequested {

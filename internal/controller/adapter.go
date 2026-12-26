@@ -337,9 +337,21 @@ func (a *Adapter) revalidateLeafConflict(ctx context.Context, s Snapshot) (Snaps
 	if a.AllowedLeaf(fresh.LiveSave, fresh) {
 		return fresh, &DeferredApplyError{Reason: "policy leaf became stock or owned during revalidation; awaiting fresh cycle"}
 	}
-	pauseErr := a.Pause(context.WithoutCancel(ctx))
-	fresh.Config.Mode = "observe"
-	return fresh, fmt.Errorf("policy leaf conflict; automatic mode paused: %v", pauseErr)
+	err = a.leafConflict(ctx, fresh.LiveSave, &fresh)
+	return fresh, err
+}
+
+// Called under the mwan3 lock, before arming a lease. A stale stock policy
+// remains untouched until a normal cycle verifies the current membership.
+func (a *Adapter) leafConflict(ctx context.Context, save string, s *Snapshot) error {
+	if stockMembershipLag(save, *s) {
+		return &DeferredApplyError{Reason: "waiting for mwan3 policy membership to match WAN status"}
+	}
+	if err := a.Pause(context.WithoutCancel(ctx)); err != nil {
+		return fmt.Errorf("policy leaf conflict; pause failed: %w", err)
+	}
+	s.Config.Mode = "observe"
+	return errors.New("policy leaf conflict; automatic mode paused")
 }
 
 func (a *Adapter) Apply(ctx context.Context, s Snapshot, w []int, explicit ...bool) error {
@@ -375,9 +387,7 @@ func (a *Adapter) Apply(ctx context.Context, s Snapshot, w []int, explicit ...bo
 	}
 	chain := "mwan3_policy_" + s.Config.Policy
 	if !a.AllowedLeaf(before, fresh) {
-		unlock()
-		pauseErr := a.Pause(withoutCommandLock(context.WithoutCancel(ctx)))
-		return fmt.Errorf("policy leaf conflict: neither current stock baseline nor owned chain; automatic mode paused: %v", pauseErr)
+		return a.leafConflict(ctx, before, &fresh)
 	}
 	restore, rules, err := BuildRules(s, w)
 	if err != nil {
@@ -397,14 +407,12 @@ func (a *Adapter) Apply(ctx context.Context, s Snapshot, w []int, explicit ...bo
 		return &DeferredApplyError{Reason: "generation changed during transaction validation"}
 	}
 	if !a.AllowedLeaf(currentSnapshot.LiveSave, currentSnapshot) {
-		unlock()
-		pauseErr := a.Pause(withoutCommandLock(context.WithoutCancel(ctx)))
-		return fmt.Errorf("policy leaf conflict during validation; automatic mode paused: %v", pauseErr)
+		return a.leafConflict(ctx, currentSnapshot.LiveSave, &currentSnapshot)
 	}
 	oldLines, _ := chainLines(before, chain)
 	currentLines, _ := chainLines(currentSnapshot.LiveSave, chain)
 	if ruleHash(oldLines) != ruleHash(currentLines) {
-		return errors.New("policy leaf changed during transaction validation")
+		return &DeferredApplyError{Reason: "verified policy leaf changed during transaction validation"}
 	}
 	before = currentSnapshot.LiveSave
 	currentUCI, err := a.uci(ctx, "mwan3_autobalancer")
