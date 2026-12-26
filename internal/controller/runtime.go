@@ -232,10 +232,6 @@ func commandFileLock(ctx context.Context, path string) (context.Context, func(),
 	return context.WithValue(ctx, commandLockKey{}, f), unlock, nil
 }
 
-func withoutCommandLock(ctx context.Context) context.Context {
-	return context.WithValue(ctx, commandLockKey{}, (*os.File)(nil))
-}
-
 func fileLock(ctx context.Context, path string) (func(), error) {
 	_, unlock, err := acquireFileLock(ctx, path)
 	return unlock, err

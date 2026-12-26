@@ -1,0 +1,83 @@
+#!/bin/sh
+# Repair only a tracker/policy same_session, never infer connectivity from ifup.
+. /lib/functions.sh
+. /lib/functions/network.sh
+. /lib/mwan3/mwan3.sh
+. /usr/libexec/mwan3-autobalancer/common.sh
+
+iface=$1
+device=$2
+ab_id "$iface" || exit 0
+case "$device" in ''|-*|*[!a-zA-Z0-9_.-]*) exit 0;; esac
+track="$MWAN3TRACK_STATUS_DIR/$iface"
+read -r epoch < "$track/ONLINE" || exit 0
+case "$epoch" in ''|0|*[!0-9]*) exit 0;; esac
+
+same_session() {
+	[ "$(mwan3_get_iface_hotplug_state "$iface")" = offline ] &&
+	[ "$(cat "$track/ONLINE")" = "$epoch" ]
+}
+
+# TIME is written at the end of a round. ONLINE alone can be optimistic.
+confirmed() {
+	local stamp
+	[ "$(cat "$track/STATUS")" = online ] || return 1
+	read -r stamp < "$track/TIME" || return 1
+	[ "$stamp" -gt "$epoch" ] && [ "$(cat "$track/LOST")" = 0 ]
+}
+
+managed() {
+	local member members targets name family enabled type
+	[ "$(uci -q get mwan3_autobalancer.main.enabled)" = 1 ] &&
+	[ "$(uci -q get mwan3_autobalancer.main.mode)" = automatic ] &&
+	[ "$(ubus call service list '{"name":"mwan3-autobalancer"}' |
+		jsonfilter -e '@["mwan3-autobalancer"].instances.controller.running')" = true ] || return 1
+	policy=$(ab_selected_policy) || return 1
+	config_get type "$policy" TYPE
+	config_get family "$iface" family ipv4
+	config_get enabled "$iface" enabled
+	[ "$type" = policy ] && [ "$family" = ipv4 ] && [ "$enabled" = 1 ] || return 1
+	config_get targets "$iface" track_ip
+	[ -n "$targets" ] || return 1
+	config_get members "$policy" use_member
+	for member in $members; do
+		ab_id "$member" || continue
+		config_get type "$member" TYPE
+		config_get name "$member" interface
+		[ "$type" = member ] && [ "$name" = "$iface" ] && return 0
+	done
+	return 1
+}
+
+config_load mwan3 || exit 0
+managed || exit 0
+# No network I/O or waiting for the tracker while holding the stock lock.
+attempts=30
+while same_session; do
+	confirmed && break
+	[ "$attempts" -gt 0 ] || exit 0
+	attempts=$((attempts-1))
+	sleep 1
+done
+same_session && confirmed || exit 0
+exec 9>/var/lock/procd_mwan3.lock
+attempts=5
+until flock -n 9; do
+	attempts=$((attempts-1))
+	[ "$attempts" -gt 0 ] || exit 0
+	sleep 1
+done
+mwan3_init
+managed && same_session && confirmed || exit 0
+network_is_up "$iface" && network_get_device live "$iface" && [ "$live" = "$device" ] || exit 0
+network_get_ipaddr addr "$iface" && [ -n "$addr" ] || exit 0
+mwan3_get_iface_id tid "$iface"
+case "$tid" in ''|0|*[!0-9]*) exit 0;; esac
+ip -4 route show table "$tid" | awk -v dev="$device" '
+	$1 == "default" { for (i=2;i<NF;i++) if ($i=="dev" && $(i+1)==dev) ok=1 }
+	END { exit !ok }' || exit 0
+# Rebuild only the selected policy, preserving stock metrics and failover.
+same_session && confirmed || exit 0
+mwan3_set_iface_hotplug_state "$iface" online || exit 1
+mwan3_create_policies_iptables "$policy" || exit 1
+logger -t mwan3-autobalancer "Reconciled $iface ($device) in $policy after fast reconnect"

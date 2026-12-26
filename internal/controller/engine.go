@@ -551,7 +551,9 @@ func (e *Engine) Reconcile(ctx context.Context, s Snapshot, explicit bool) error
 	// applied topology consists of temporary disconnects.
 	holdDisconnect := !explicit && changed && len(old) == len(s.Channels) && e.waitingForReconnect(s, now)
 	restoring := !explicit && e.state.RestoreWeights && !changed && len(old) == len(weights)
-	if restoring {
+	// A stock rebuild needs a repair even if the new estimate is within
+	// hysteresis. Repair with the last stable weights in that case.
+	if restoring || (!explicit && !ShouldApply(old, weights, now, last, changed, s.Config.Hysteresis, 0)) {
 		weights = old
 	}
 	freshSample := false
@@ -590,6 +592,9 @@ func (e *Engine) Reconcile(ctx context.Context, s Snapshot, explicit bool) error
 		return err
 	}
 	if holdDisconnect && NativeBaseline(actual, s) {
+		e.mu.Lock()
+		e.clearDeferredDiagnostic()
+		e.mu.Unlock()
 		return e.save()
 	}
 	leafChanged := !exists || !equivalentRules(got, expected)

@@ -92,6 +92,10 @@ If configuration or WAN generation changes before an update is armed, the contro
 
 Controller and LuCI 0.1.5-r1 add optional Yandex discovery. Existing configurations continue using the manual URL provider until Yandex is selected.
 
+Backend 0.1.6-r3 waits when the complete stock rule set matches a different set of online WANs during hotplug. Each normal cycle checks again without changing the configured mode or forcing a speed test. Application resumes only after the current stock policy or the controller's recorded rules pass validation. Restoring a rebuilt policy respects the configured weight hysteresis. Foreign rules still pause automatic mode. A previous hard pause requires verified rollback and explicit re-enabling.
+
+Backend 0.1.6-r2 repairs a fast reconnect race on tracked IPv4 members of the selected policy in automatic mode. A late `disconnected` event can leave mwan3 offline even after the tracker reports its first connection. The hotplug helper waits up to 30 seconds for a successful tracking round in the same session, checks the live device and route under the mwan3 lock, and rebuilds the selected stock policy. Traffic can resume before the next speed measurement. It does not change UCI weights, measurement budgets or the configured failover order. Remove any older per-interface workaround when upgrading.
+
 Controller and LuCI 0.1.6-r1 add reconnect-safe measurement scheduling with persisted per-WAN attempt spacing and failure backoff. Existing probe budgets, URLs, maintenance intervals and routing settings are retained.
 
 ## Reference project

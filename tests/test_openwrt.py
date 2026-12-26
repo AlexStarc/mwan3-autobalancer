@@ -16,6 +16,9 @@ import tempfile
 import time
 import unittest
 
+if __name__ == "__main__":
+    from test_reconnect import Reconnect
+
 ROOT = Path(__file__).resolve().parents[1]
 
 

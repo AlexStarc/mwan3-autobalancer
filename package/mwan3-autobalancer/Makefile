@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mwan3-autobalancer
 PKG_VERSION:=0.1.6
-PKG_RELEASE:=1
+PKG_RELEASE:=3
 PKG_LICENSE:=MIT
 PKG_LICENSE_FILES:=LICENSE
 PKG_MAINTAINER:=Alex Starchenko
@@ -55,13 +55,15 @@ endef
 
 define Package/mwan3-autobalancer/install
 	$(call GoPackage/Package/Install/Bin,$(1))
+	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface
+	$(INSTALL_DATA) $(AB_SOURCE_DIR)/openwrt/hotplug.d/iface/19-mwan3-autobalancer $(1)/etc/hotplug.d/iface/19-mwan3-autobalancer
 	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d
 	$(INSTALL_DIR) -m0700 $(1)/etc/mwan3-autobalancer
 	$(INSTALL_CONF) $(AB_SOURCE_DIR)/openwrt/config/mwan3_autobalancer $(1)/etc/config/mwan3_autobalancer
 	$(INSTALL_CONF) $(AB_SOURCE_DIR)/openwrt/config/budgets $(1)/etc/mwan3-autobalancer/budgets
 	$(INSTALL_BIN) $(AB_SOURCE_DIR)/openwrt/init.d/mwan3-autobalancer $(1)/etc/init.d/mwan3-autobalancer
 	$(INSTALL_DIR) $(1)/usr/libexec/mwan3-autobalancer $(1)/usr/libexec/rpcd
-	$(INSTALL_BIN) $(AB_SOURCE_DIR)/openwrt/libexec/bounded $(AB_SOURCE_DIR)/openwrt/libexec/watchdog $(AB_SOURCE_DIR)/openwrt/libexec/restore $(AB_SOURCE_DIR)/openwrt/libexec/stock-restore $(AB_SOURCE_DIR)/openwrt/libexec/stock-iptables $(AB_SOURCE_DIR)/openwrt/libexec/stop-instances $(AB_SOURCE_DIR)/openwrt/libexec/fallback-rollback $(1)/usr/libexec/mwan3-autobalancer/
+	$(INSTALL_BIN) $(AB_SOURCE_DIR)/openwrt/libexec/reconnect $(AB_SOURCE_DIR)/openwrt/libexec/bounded $(AB_SOURCE_DIR)/openwrt/libexec/watchdog $(AB_SOURCE_DIR)/openwrt/libexec/restore $(AB_SOURCE_DIR)/openwrt/libexec/stock-restore $(AB_SOURCE_DIR)/openwrt/libexec/stock-iptables $(AB_SOURCE_DIR)/openwrt/libexec/stop-instances $(AB_SOURCE_DIR)/openwrt/libexec/fallback-rollback $(1)/usr/libexec/mwan3-autobalancer/
 	$(INSTALL_DATA) $(AB_SOURCE_DIR)/openwrt/libexec/common.sh $(AB_SOURCE_DIR)/openwrt/libexec/leaf.awk $(1)/usr/libexec/mwan3-autobalancer/
 	$(INSTALL_BIN) $(AB_SOURCE_DIR)/openwrt/rpcd/mwan3.autobalancer $(1)/usr/libexec/rpcd/mwan3.autobalancer
 endef
